@@ -16,6 +16,7 @@ last_check = "Never"
 active_trade = None
 journal = []
 stats = {"wins": 0, "losses": 0, "total_pnl": 0.0, "total_pnl_pct": 0.0}
+trade_lock = threading.Lock()
 
 def lagos_time():
     return (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%H:%M:%S")
@@ -54,7 +55,6 @@ def _download_history():
     close = df['Close']
     vol = df['Volume'] if 'Volume' in df.columns else None
     if len(close) < 100: return None
-
     ema9 = float(ta.trend.ema_indicator(close, window=9).iloc[-1])
     ema20 = float(ta.trend.ema_indicator(close, window=20).iloc[-1])
     ema21 = float(ta.trend.ema_indicator(close, window=21).iloc[-1])
@@ -63,11 +63,9 @@ def _download_history():
     rsi_prev = float(ta.momentum.rsi(close, window=14).iloc[-2])
     roc = float(ta.momentum.roc(close, window=9).iloc[-1])
     fut_price = float(close.iloc[-1])
-
     vol_avg = float(vol.rolling(20).mean().iloc[-1]) if vol is not None and len(vol)>=20 else 0
     vol_now = float(vol.iloc[-1]) if vol is not None else 0
     vol_prev = float(vol.iloc[-2]) if vol is not None and len(vol)>=2 else 0
-
     if vol_avg == 0 or vol_now == 0 or pd.isna(vol_avg) or pd.isna(vol_now):
         vol_ok = True
         vol_avg = 200
@@ -75,7 +73,6 @@ def _download_history():
         vol_prev = 150
     else:
         vol_ok = vol_now >= vol_avg*0.40
-
     ema9_prev = float(ta.trend.ema_indicator(close, window=9).iloc[-2])
     ema_spread = (max(ema9, ema20, ema21) - min(ema9, ema20, ema21)) / fut_price * 100
     return {"ema9":ema9,"ema20":ema20,"ema21":ema21,"ema200":ema200,"rsi":rsi,"rsi_prev":rsi_prev,"roc":roc,"fut_price":fut_price,"vol_ok":vol_ok,"vol_now":vol_now,"vol_avg":vol_avg,"vol_prev":vol_prev,"ema9_slope_up":ema9>ema9_prev,"ema9_slope_down":ema9<ema9_prev,"ema_spread":ema_spread}
@@ -88,7 +85,6 @@ def get_history():
                 result = future.result(timeout=30)
                 if result is not None:
                     return result
-                print(f"HISTORY EMPTY retry {retry}", flush=True)
         except FutureTimeout:
             print(f"HISTORY TIMEOUT 30s retry {retry}", flush=True)
         except Exception as e:
@@ -106,26 +102,56 @@ def get_data():
 
 def close_trade(exit_price, reason):
     global active_trade
-    if not active_trade: return
-    entry = active_trade["entry"]
-    direction = active_trade["dir"]
-    pnl = (exit_price - entry) if direction == "BUY" else (entry - exit_price)
-    pnl_pct = (pnl / entry) * 100
-    is_win = pnl > 0
-    journal.append({"dir":direction,"entry":entry,"exit":exit_price,"tp":active_trade["tp"],"sl":active_trade["sl"],"reason":reason,"pnl":pnl,"pnl_pct":pnl_pct,"win":is_win,"entry_time":active_trade.get("entry_time",""),"exit_time":lagos_datetime()})
-    stats["total_pnl"] += pnl
-    stats["total_pnl_pct"] += pnl_pct
-    if is_win: stats["wins"] += 1
-    else: stats["losses"] += 1
-    total = stats["wins"] + stats["losses"]
-    win_rate = (stats["wins"] / total * 100) if total > 0 else 0
-    emoji = "✅" if is_win else "❌"
-    send_tg(f"{emoji} <b>{reason} {direction}</b>\n{entry:.2f} -&gt; {exit_price:.2f}\nPnL: {pnl:+.2f} ({pnl_pct:+.2f}%)\n--- JOURNAL ---\nWins: {stats['wins']} | Losses: {stats['losses']} | Win Rate: {win_rate:.1f}%\nTotal PnL: {stats['total_pnl']:+.2f} ({stats['total_pnl_pct']:+.2f}%)\nTotal Trades: {total}")
-    active_trade = None
+    with trade_lock:
+        if not active_trade: return
+        entry = active_trade["entry"]
+        direction = active_trade["dir"]
+        pnl = (exit_price - entry) if direction == "BUY" else (entry - exit_price)
+        pnl_pct = (pnl / entry) * 100
+        is_win = pnl > 0
+        journal.append({"dir":direction,"entry":entry,"exit":exit_price,"tp":active_trade["tp"],"sl":active_trade["sl"],"reason":reason,"pnl":pnl,"pnl_pct":pnl_pct,"win":is_win,"entry_time":active_trade.get("entry_time",""),"exit_time":lagos_datetime()})
+        stats["total_pnl"] += pnl
+        stats["total_pnl_pct"] += pnl_pct
+        if is_win: stats["wins"] += 1
+        else: stats["losses"] += 1
+        total = stats["wins"] + stats["losses"]
+        win_rate = (stats["wins"] / total * 100) if total > 0 else 0
+        emoji = "✅" if is_win else "❌"
+        send_tg(f"{emoji} <b>{reason} {direction}</b>\n{entry:.2f} -&gt; {exit_price:.2f}\nPnL: {pnl:+.2f} ({pnl_pct:+.2f}%)\n--- JOURNAL ---\nWins: {stats['wins']} | Losses: {stats['losses']} | Win Rate: {win_rate:.1f}%\nTotal PnL: {stats['total_pnl']:+.2f} ({stats['total_pnl_pct']:+.2f}%)\nTotal Trades: {total}")
+        active_trade = None
 
+# ===== NEW: FAST LOOP - every 5 seconds, price + TP/SL only =====
+def fast_price_loop():
+    global last_price, last_check
+    print("FAST LOOP STARTED - every 5s", flush=True)
+    while True:
+        try:
+            spot = get_spot_price()
+            if spot is not None:
+                last_price = spot
+                last_check = lagos_time()
+                # Check TP/SL instantly if in a trade
+                if active_trade:
+                    entry = active_trade["entry"]
+                    if active_trade["dir"] == "BUY":
+                        if spot >= active_trade["tp"]:
+                            close_trade(spot, "TP HIT BUY")
+                        elif spot <= active_trade["sl"]:
+                            close_trade(spot, "SL HIT BUY")
+                    else:
+                        if spot <= active_trade["tp"]:
+                            close_trade(spot, "TP HIT SELL")
+                        elif spot >= active_trade["sl"]:
+                            close_trade(spot, "SL HIT SELL")
+            time.sleep(5)
+        except Exception as e:
+            print(f"FAST ERR {e}", flush=True)
+            time.sleep(5)
+
+# ===== SLOW LOOP - every 2 mins, signals only =====
 def check_market():
-    global last_price, last_rsi, last_check, active_trade
-    print("MARKET V14.2 $40 TP $20 SL STARTED", flush=True)
+    global last_rsi, active_trade
+    print("MARKET V14.3 FAST+SLOW STARTED", flush=True)
     while True:
         try:
             d = get_data()
@@ -133,18 +159,12 @@ def check_market():
                 print("NO DATA - retry in 60s", flush=True)
                 time.sleep(60); continue
             price = d["price"]; ema9=d["ema9"]; ema20=d["ema20"]; ema21=d["ema21"]; ema200=d["ema200"]; rsi=d["rsi"]; roc=d["roc"]
-            last_price=price; last_rsi=rsi; last_check=lagos_time()
-            print(f"CHECK {price:.2f} RSI {rsi:.1f} ROC {roc:.4f} SPREAD {d['ema_spread']:.3f}% VOL {d['vol_now']:.0f}/{d['vol_avg']:.0f}", flush=True)
+            last_rsi=rsi
+            print(f"SIGNAL CHECK {price:.2f} RSI {rsi:.1f} ROC {roc:.4f} SPREAD {d['ema_spread']:.3f}%", flush=True)
 
+            # If in trade, fast loop handles exit, don't look for new signal
             if active_trade:
-                entry=active_trade["entry"]
-                if active_trade["dir"]=="BUY":
-                    if price>=active_trade["tp"]: close_trade(price, "TP HIT BUY")
-                    elif price<=active_trade["sl"]: close_trade(price, "SL HIT BUY")
-                else:
-                    if price<=active_trade["tp"]: close_trade(price, "TP HIT SELL")
-                    elif price>=active_trade["sl"]: close_trade(price, "SL HIT SELL")
-                if active_trade: time.sleep(90); continue
+                time.sleep(60); continue
 
             dist_200 = abs(price-ema200)/price*100
             if abs(roc) < 0.001 and d["ema_spread"] > 0.3:
@@ -178,17 +198,18 @@ def check_market():
             buy_score = sum(1 for _,ok in buy_filters if ok)
             sell_score = sum(1 for _,ok in sell_filters if ok)
 
-            # --- NEW: $40 TP / $20 SL ---
             if buy_score == 5:
                 tp=price+40; sl=price-20
                 details="\n".join([f"{'✅' if ok else '❌'} {name}" for name,ok in buy_filters])
                 if send_tg(f"⚡ <b>BUY 5/5 EARLY</b>\nSPOT {price:.2f} FUT {d['fut_price']:.2f}\nEntry {price:.2f}\nTP {tp:.2f} (+$40)\nSL {sl:.2f} (-$20)\n\n{details}\nScore {buy_score}/5"):
-                    active_trade={"dir":"BUY","entry":price,"tp":tp,"sl":sl,"entry_time":lagos_datetime(),"scores":f"{buy_score}/5","details":details}
+                    with trade_lock:
+                        active_trade={"dir":"BUY","entry":price,"tp":tp,"sl":sl,"entry_time":lagos_datetime(),"scores":f"{buy_score}/5","details":details}
             elif sell_score == 5:
                 tp=price-40; sl=price+20
                 details="\n".join([f"{'✅' if ok else '❌'} {name}" for name,ok in sell_filters])
                 if send_tg(f"⚡ <b>SELL 5/5 EARLY</b>\nSPOT {price:.2f} FUT {d['fut_price']:.2f}\nEntry {price:.2f}\nTP {tp:.2f} (-$40)\nSL {sl:.2f} (+$20)\n\n{details}\nScore {sell_score}/5"):
-                    active_trade={"dir":"SELL","entry":price,"tp":tp,"sl":sl,"entry_time":lagos_datetime(),"scores":f"{sell_score}/5","details":details}
+                    with trade_lock:
+                        active_trade={"dir":"SELL","entry":price,"tp":tp,"sl":sl,"entry_time":lagos_datetime(),"scores":f"{sell_score}/5","details":details}
             time.sleep(120)
         except Exception as e:
             print(f"ERR {e}", flush=True); time.sleep(60)
@@ -205,7 +226,7 @@ def telegram_loop():
                 if chat!=CHAT_ID: continue
                 if "/status" in text or "/start" in text:
                     tr="No trade" if not active_trade else f"{active_trade['dir']} {active_trade['entry']:.2f}"
-                    send_tg(f"✅ <b>V14.2 $40/$20 LIVE</b>\nSPOT {last_price:.2f}\n{tr}\nLast {last_check} Lagos")
+                    send_tg(f"✅ <b>V14.3 FAST LIVE</b>\nSPOT {last_price:.2f}\n{tr}\nLast {last_check} Lagos")
                 elif "/pnl" in text or "/stats" in text:
                     total = stats["wins"] + stats["losses"]
                     wr = (stats["wins"]/total*100) if total>0 else 0
@@ -222,9 +243,10 @@ def telegram_loop():
         except: time.sleep(3)
 
 @app.route("/")
-def home(): return f"V14.2 $40/$20 {last_price} {last_check} | Wins {stats['wins']} Losses {stats['losses']} PnL {stats['total_pnl']:.2f}"
+def home(): return f"V14.3 FAST {last_price} {last_check} | Wins {stats['wins']} Losses {stats['losses']} PnL {stats['total_pnl']:.2f}"
 
 threading.Thread(target=telegram_loop, daemon=True).start()
+threading.Thread(target=fast_price_loop, daemon=True).start()
 threading.Thread(target=check_market, daemon=True).start()
 
 if __name__ == "__main__":
