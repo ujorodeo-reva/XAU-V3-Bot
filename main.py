@@ -3,6 +3,7 @@ from flask import Flask
 import yfinance as yf
 import pandas as pd
 import ta
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -14,8 +15,6 @@ last_check = "Never"
 active_trade = None
 journal = []
 stats = {"wins": 0, "losses": 0, "total_pnl": 0.0, "total_pnl_pct": 0.0}
-prev_rsi = 0
-prev_vol = 0
 
 def send_tg(text):
     for attempt in range(3):
@@ -39,46 +38,56 @@ def get_spot_price():
         except: continue
     return None
 
+def _download_history():
+    time.sleep(random.uniform(0.5,1))
+    df = yf.download("GC=F", period="7d", interval="5m", progress=False, auto_adjust=True, threads=False)
+    if df.empty: return None
+    if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
+    df = df.dropna()
+    close = df['Close']
+    vol = df['Volume'] if 'Volume' in df.columns else None
+    if len(close) < 100: return None
+
+    ema9 = float(ta.trend.ema_indicator(close, window=9).iloc[-1])
+    ema20 = float(ta.trend.ema_indicator(close, window=20).iloc[-1])
+    ema21 = float(ta.trend.ema_indicator(close, window=21).iloc[-1])
+    ema200 = float(ta.trend.ema_indicator(close, window=200).iloc[-1] if len(close)>=200 else ta.trend.ema_indicator(close, window=100).iloc[-1])
+    rsi = float(ta.momentum.rsi(close, window=14).iloc[-1])
+    rsi_prev = float(ta.momentum.rsi(close, window=14).iloc[-2])
+    roc = float(ta.momentum.roc(close, window=9).iloc[-1])
+    fut_price = float(close.iloc[-1])
+
+    vol_avg = float(vol.rolling(20).mean().iloc[-1]) if vol is not None and len(vol)>=20 else 0
+    vol_now = float(vol.iloc[-1]) if vol is not None else 0
+    vol_prev = float(vol.iloc[-2]) if vol is not None and len(vol)>=2 else 0
+
+    if vol_avg == 0 or vol_now == 0 or pd.isna(vol_avg) or pd.isna(vol_now):
+        vol_ok = True
+        vol_avg = 200
+        vol_now = 200
+        vol_prev = 150
+    else:
+        vol_ok = vol_now >= vol_avg*0.40
+
+    ema9_prev = float(ta.trend.ema_indicator(close, window=9).iloc[-2])
+    ema_spread = (max(ema9, ema20, ema21) - min(ema9, ema20, ema21)) / fut_price * 100
+    return {"ema9":ema9,"ema20":ema20,"ema21":ema21,"ema200":ema200,"rsi":rsi,"rsi_prev":rsi_prev,"roc":roc,"fut_price":fut_price,"vol_ok":vol_ok,"vol_now":vol_now,"vol_avg":vol_avg,"vol_prev":vol_prev,"ema9_slope_up":ema9>ema9_prev,"ema9_slope_down":ema9<ema9_prev,"ema_spread":ema_spread}
+
 def get_history():
-    for retry in range(3):
+    # FIX: Never let Yahoo hang for more than 30s
+    for retry in range(2):
         try:
-            time.sleep(random.uniform(1,2))
-            df = yf.download("GC=F", period="7d", interval="5m", progress=False, auto_adjust=True, threads=False)
-            if df.empty: continue
-            if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
-            df = df.dropna()
-            close = df['Close']
-            vol = df['Volume'] if 'Volume' in df.columns else None
-            if len(close) < 100: return None
-
-            ema9 = float(ta.trend.ema_indicator(close, window=9).iloc[-1])
-            ema20 = float(ta.trend.ema_indicator(close, window=20).iloc[-1])
-            ema21 = float(ta.trend.ema_indicator(close, window=21).iloc[-1])
-            ema200 = float(ta.trend.ema_indicator(close, window=200).iloc[-1] if len(close)>=200 else ta.trend.ema_indicator(close, window=100).iloc[-1])
-            rsi = float(ta.momentum.rsi(close, window=14).iloc[-1])
-            rsi_prev = float(ta.momentum.rsi(close, window=14).iloc[-2])
-            roc = float(ta.momentum.roc(close, window=9).iloc[-1])
-            fut_price = float(close.iloc[-1])
-
-            vol_avg = float(vol.rolling(20).mean().iloc[-1]) if vol is not None and len(vol)>=20 else 0
-            vol_now = float(vol.iloc[-1]) if vol is not None else 0
-            vol_prev = float(vol.iloc[-2]) if vol is not None and len(vol)>=2 else 0
-
-            if vol_avg == 0 or vol_now == 0 or pd.isna(vol_avg) or pd.isna(vol_now):
-                vol_ok = True
-                vol_avg = 200
-                vol_now = 200
-                vol_prev = 150
-            else:
-                vol_ok = vol_now >= vol_avg*0.40
-
-            ema9_prev = float(ta.trend.ema_indicator(close, window=9).iloc[-2])
-            # EARLY: How squeezed are EMAs?
-            ema_spread = (max(ema9, ema20, ema21) - min(ema9, ema20, ema21)) / price if False else (max(ema9, ema20, ema21) - min(ema9, ema20, ema21)) / fut_price * 100
-            return {"ema9":ema9,"ema20":ema20,"ema21":ema21,"ema200":ema200,"rsi":rsi,"rsi_prev":rsi_prev,"roc":roc,"fut_price":fut_price,"vol_ok":vol_ok,"vol_now":vol_now,"vol_avg":vol_avg,"vol_prev":vol_prev,"ema9_slope_up":ema9>ema9_prev,"ema9_slope_down":ema9<ema9_prev,"ema_spread":ema_spread}
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                future = ex.submit(_download_history)
+                result = future.result(timeout=30)
+                if result is not None:
+                    return result
+                print(f"HISTORY EMPTY retry {retry}", flush=True)
+        except FutureTimeout:
+            print(f"HISTORY TIMEOUT 30s retry {retry} - Yahoo hanging, skipping", flush=True)
         except Exception as e:
             print(f"HISTORY FAIL retry {retry} {e}", flush=True)
-            time.sleep(40)
+        time.sleep(10)
     return None
 
 def get_data():
@@ -91,8 +100,7 @@ def get_data():
 
 def close_trade(exit_price, reason):
     global active_trade
-    if not active_trade:
-        return
+    if not active_trade: return
     entry = active_trade["entry"]
     direction = active_trade["dir"]
     pnl = (exit_price - entry) if direction == "BUY" else (entry - exit_price)
@@ -111,11 +119,14 @@ def close_trade(exit_price, reason):
 
 def check_market():
     global last_price, last_rsi, last_check, active_trade
-    print("MARKET V14 EARLY STARTED", flush=True)
+    print("MARKET V14.1 TIMEOUT FIX STARTED", flush=True)
     while True:
         try:
+            print(f"HEARTBEAT {time.strftime('%H:%M:%S')} - fetching data...", flush=True)
             d = get_data()
-            if d is None: time.sleep(120); continue
+            if d is None:
+                print("NO DATA - retry in 60s", flush=True)
+                time.sleep(60); continue
             price = d["price"]; ema9=d["ema9"]; ema20=d["ema20"]; ema21=d["ema21"]; ema200=d["ema200"]; rsi=d["rsi"]; roc=d["roc"]
             last_price=price; last_rsi=rsi; last_check=time.strftime("%H:%M:%S")
             print(f"CHECK {price:.2f} RSI {rsi:.1f} ROC {roc:.4f} SPREAD {d['ema_spread']:.3f}% VOL {d['vol_now']:.0f}/{d['vol_avg']:.0f}", flush=True)
@@ -131,28 +142,16 @@ def check_market():
                 if active_trade: time.sleep(90); continue
 
             dist_200 = abs(price-ema200)/price*100
-            # EARLY: Don't skip flat - flat IS the setup. Only skip if totally dead
             if abs(roc) < 0.001 and d["ema_spread"] > 0.3:
                 print("DEAD FLAT SKIP", flush=True); time.sleep(90); continue
 
-            # ===== V14 EARLY SCORING - MUST BE 5/5 =====
-            # Score 1: EMA SQUEEZE + ORDER STARTING TO FORM (not already exploded)
-            # BUY: EMAs squeezed + price just above EMA9 + EMA9 starting to turn up
             buy_ema = (d["ema_spread"] < 0.15) and (abs(price - ema20)/price*100 < 0.15) and (ema9 > ema20) and (price > ema9)
             sell_ema = (d["ema_spread"] < 0.15) and (abs(price - ema20)/price*100 < 0.15) and (ema9 < ema20) and (price < ema9)
-
-            # Score 2: RSI TURNING EARLY - in middle, starting to turn, not already overbought
             buy_rsi = (45 < rsi < 58) and (rsi > d["rsi_prev"])
             sell_rsi = (42 < rsi < 55) and (rsi < d["rsi_prev"])
-
-            # Score 3: EARLY MOMENTUM - just starting, volume building
             buy_mom = (roc > 0.002) and (d["vol_now"] > d["vol_prev"]) and d["ema9_slope_up"]
             sell_mom = (roc < -0.002) and (d["vol_now"] > d["vol_prev"]) and d["ema9_slope_down"]
-
-            # Score 4: DISTANCE - price still near EMA200, not stretched far away
             dist_ok = 0.05 < dist_200 < 1.0
-
-            # Score 5: TREND - price on correct side of EMA200 (big trend) + EMA20
             buy_trend = (price > ema200) and (price > ema20)
             sell_trend = (price < ema200) and (price < ema20)
 
@@ -200,7 +199,7 @@ def telegram_loop():
                 if chat!=CHAT_ID: continue
                 if "/status" in text or "/start" in text:
                     tr="No trade" if not active_trade else f"{active_trade['dir']} {active_trade['entry']:.2f}"
-                    send_tg(f"✅ <b>V14 EARLY LIVE</b>\nSPOT {last_price:.2f}\n{tr}\nLast {last_check}")
+                    send_tg(f"✅ <b>V14.1 EARLY LIVE</b>\nSPOT {last_price:.2f}\n{tr}\nLast {last_check}")
                 elif "/pnl" in text or "/stats" in text:
                     total = stats["wins"] + stats["losses"]
                     wr = (stats["wins"]/total*100) if total>0 else 0
@@ -217,7 +216,7 @@ def telegram_loop():
         except: time.sleep(3)
 
 @app.route("/")
-def home(): return f"V14 EARLY {last_price} {last_check} | Wins {stats['wins']} Losses {stats['losses']} PnL {stats['total_pnl']:.2f}"
+def home(): return f"V14.1 EARLY {last_price} {last_check} | Wins {stats['wins']} Losses {stats['losses']} PnL {stats['total_pnl']:.2f}"
 
 threading.Thread(target=telegram_loop, daemon=True).start()
 threading.Thread(target=check_market, daemon=True).start()
